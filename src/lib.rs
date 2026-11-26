@@ -127,9 +127,12 @@ use std::{
     any::type_name,
     fmt::{Debug, Formatter},
     marker::PhantomData,
-    mem,
+    mem::MaybeUninit,
     sync::Arc,
 };
+
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("leanbox currently requires a 64-bit target pointer width");
 
 pub use short_typeid::ShortTypeId;
 
@@ -138,7 +141,7 @@ pub use short_typeid::ShortTypeId;
 pub const DEFAULT_N: usize = 3;
 
 /// Returns true if `T` fits in `N * 8` bytes AND its alignment is at most `align_of::<u64>()` (8 bytes).
-/// Types that exceed either bound are heap-allocated via `PtrBox`.
+/// Types that exceed either bound are heap-allocated via `Box`.
 #[inline]
 pub(crate) const fn is_inlinable<T, const N: usize>() -> bool {
     std::mem::size_of::<T>() <= N * 8 && std::mem::align_of::<T>() <= std::mem::align_of::<u64>()
@@ -156,14 +159,42 @@ pub fn default_type_registry() -> Arc<TypeRegistry<(), 3>> {
 //     leanbox.downcast_ref::<LocalStr>().unwrap().len()
 // }
 
+/// Static per-type clone and drop function pointers for an [`ErasedBox<N>`].
+#[derive(Debug)]
+pub(crate) struct FieldFns<const N: usize> {
+    pub(crate) clone_fn: fn(&ErasedBox<N>) -> ErasedBox<N>,
+    pub(crate) drop_fn: fn(&mut ErasedBox<N>),
+}
+
+struct FieldFnsFor<T, const N: usize>(PhantomData<T>);
+
+impl<T: 'static + Clone, const N: usize> FieldFnsFor<T, N> {
+    const FNS: FieldFns<N> = FieldFns {
+        clone_fn: |erased_box| {
+            // Safe assuming this is used only inside a safe API like LeanBox/BoxStruct, so the clone
+            // is consistent with the initialization type T.
+            let value_ref = unsafe { erased_box.downcast_ref::<T>() };
+            ErasedBox::new(value_ref.clone())
+        },
+        drop_fn: |erased_box| {
+            // Safe because this will only be called from a struct that initializes and is consistent in type T
+            unsafe { erased_box.drop_typed::<T>() }
+        },
+    };
+}
+
+#[inline]
+pub(crate) fn field_fns_for<T: 'static + Clone, const N: usize>() -> &'static FieldFns<N> {
+    &FieldFnsFor::<T, N>::FNS
+}
+
 /// Metadata specific to a particular type stored within a [LeanBox], to enable [Drop] [Clone] etc. as well as
 /// possible customer-specified metadata struct C.
 #[derive(Debug, Clone)]
 pub struct TypeMetadata<C, const N: usize> {
     /// Type name, for easier debugging
     type_name: &'static str,
-    drop_fn: fn(&mut ErasedBox<N>),
-    clone_fn: fn(&ErasedBox<N>) -> ErasedBox<N>,
+    pub(crate) fns: &'static FieldFns<N>,
     debug_fn: fn(&ErasedBox<N>, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error>,
     custom_meta: C,
 }
@@ -174,16 +205,7 @@ impl<C, const N: usize> TypeMetadata<C, N> {
     pub fn init_from_type<T: 'static + Clone + Debug>(custom: C) -> Self {
         Self {
             type_name: type_name::<T>(),
-            drop_fn: |erased_box| {
-                // Safe because this will only be called from a struct that initializes and is consistent in type T
-                unsafe { erased_box.drop_typed::<T>() }
-            },
-            clone_fn: |erased_box| {
-                // Safe assuming this is used only inside a safe API like LeanBox, so the clone is consistent
-                // with the LeanBox (or LeanBoxStruct field) initialization type.
-                let value_ref = unsafe { erased_box.downcast_ref::<T>() };
-                ErasedBox::new(value_ref.clone())
-            },
+            fns: field_fns_for::<T, N>(),
             debug_fn: |erased_box, f| {
                 // Safe as this is only used within LeanBox/BoxStruct implementations
                 let value_ref = unsafe { erased_box.downcast_ref::<T>() };
@@ -366,14 +388,14 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
 impl<const N: usize, C> Drop for LeanBoxWithMeta<C, N> {
     #[inline]
     fn drop(&mut self) {
-        (self.type_meta.drop_fn)(&mut self.inner)
+        (self.type_meta.fns.drop_fn)(&mut self.inner)
     }
 }
 
 impl<const N: usize, C: Clone> Clone for LeanBoxWithMeta<C, N> {
     #[inline]
     fn clone(&self) -> Self {
-        let new_inner_box = (self.type_meta.clone_fn)(&self.inner);
+        let new_inner_box = (self.type_meta.fns.clone_fn)(&self.inner);
         Self {
             inner: new_inner_box,
             type_meta: self.type_meta.clone(),
@@ -384,16 +406,12 @@ impl<const N: usize, C: Clone> Clone for LeanBoxWithMeta<C, N> {
 
 impl<const N: usize, C> std::fmt::Debug for LeanBoxWithMeta<C, N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Unsafe: this is safe as we are copying from the same inner type and we know the debug fn is tied to that type
         write!(
             f,
             "LeanBox<{}, {}>({:?})",
             N,
             self.type_meta.type_name,
-            DebuggableErasedBox(
-                unsafe { ErasedBox::copy_from(&self.inner) },
-                self.type_meta.debug_fn
-            )
+            DebuggableErasedBox(&self.inner, self.type_meta.debug_fn)
         )
     }
 }
@@ -460,45 +478,45 @@ macro_rules! typed_zip_dispatcher {
 }
 
 /// This is a core abstraction but is not meant to be a user-facing type.  It provides a "type-erased" Box, which can be
-/// inlinable to save on allocations and for speed.  Using type programming and the `IsBoxInlinable` trait, we
-/// statically determine, for each T, whether the Box, when it is initialized with a type T, should be an `InlineBox` or
-/// a `PtrBox`. This allows for extremely fast access to the type with no branches, pretty much as fast as a direct &T.
+/// inlinable to save on allocations and for speed.  We statically determine, for each `T`, whether `ErasedBox<N>` stores
+/// `T` inline in its `[MaybeUninit<u64>; N]` buffer or as a heap `Box<T>` pointer (`is_inlinable::<T, N>()`).
+/// This allows for extremely fast access to the type with no runtime branches, pretty much as fast as a direct `&T`.
 ///
 /// This type is NOT safe to use by itself.  The reason is that it does not keep track of T or do any type checking;
 /// that is left to a container type like [LeanBox].  Thus, this type is at the core and when surrounded with proper
 /// type checking then it can work safely and effectively.
 #[derive(Debug)]
 pub struct ErasedBox<const N: usize = DEFAULT_N> {
-    bytes: [u64; N],
+    bytes: [MaybeUninit<u64>; N],
 }
 
 // NOTE: this is implemented only so we can do `mem::take()` on an ErasedBox, for transferring box contents
 impl<const N: usize> Default for ErasedBox<N> {
+    #[inline]
     fn default() -> Self {
-        Self { bytes: [0; N] }
+        Self {
+            bytes: [MaybeUninit::uninit(); N],
+        }
     }
 }
 
 impl<const N: usize> ErasedBox<N> {
     // Safe because we explicitly check size and alignment of T... access by a different T is what makes it unsafe
+    #[inline]
     fn new<T: 'static>(value: T) -> Self {
-        let mut me = Self { bytes: [0; N] };
+        assert!(N >= 1, "ErasedBox/LeanBox requires N >= 1");
+        let mut bytes = [MaybeUninit::uninit(); N];
         if is_inlinable::<T, N>() {
+            // Safe: size_of::<T>() <= N * 8 and align_of::<T>() <= align_of::<u64>(),
+            // and ptr::write moves `value` into `bytes` without dropping `value` or reading uninit memory.
             unsafe {
-                init_inline_byte_buffer(&mut me.bytes, value);
+                std::ptr::write(bytes.as_mut_ptr() as *mut T, value);
             }
         } else {
-            #[cfg(target_pointer_width = "64")]
-            unsafe {
-                init_ptr_box_buffer(&mut me.bytes[0], value);
-            }
+            let ptr: *mut T = Box::into_raw(Box::new(value));
+            bytes[0].write(ptr as u64);
         }
-        me
-    }
-
-    #[inline]
-    pub fn first_u64(self) -> u64 {
-        self.bytes[0]
+        Self { bytes }
     }
 
     /// Copies raw bytes from another ErasedBox.  This should only be used when we can be sure that
@@ -515,20 +533,14 @@ impl<const N: usize> ErasedBox<N> {
     /// # Safety
     /// This API is NOT safe to use by itself.  The reason is that it does not keep track of T or do any type checking;
     /// Another mechanism is needed to verify that T is correct and matches the underlying content.  This is what
-    /// the main the main types [LeanBox] and [RegistryBoxStruct] etc are for.
+    /// the main types [LeanBox] and [RegistryBoxStruct] etc are for.
     #[inline]
     pub unsafe fn downcast_ref<T: 'static>(&self) -> &T {
-        // Unfortunately below does not work, "error: generic parameters may not be used in const operations"
-        // let cast_self: &get_box_type_for_T!(T, N) = mem::transmute(self);
-        // cast_self.downcast_ref()
-
-        // For now this if condition should become const for each T and thus should get compiled away
         if is_inlinable::<T, N>() {
-            let cast_self: &InlineBox<T, N> = mem::transmute(self);
-            cast_self.downcast_ref()
+            &*(self.bytes.as_ptr() as *const T)
         } else {
-            let cast_self: &PtrBox<T, N> = mem::transmute(self);
-            cast_self.downcast_ref()
+            let ptr = self.bytes[0].assume_init() as *const T;
+            &*ptr
         }
     }
 
@@ -537,213 +549,38 @@ impl<const N: usize> ErasedBox<N> {
     /// # Safety
     /// This API is NOT safe to use by itself.  The reason is that it does not keep track of T or do any type checking;
     /// Another mechanism is needed to verify that T is correct and matches the underlying content.  This is what
-    /// the main the main types [LeanBox] and [RegistryBoxStruct] etc are for.
+    /// the main types [LeanBox] and [RegistryBoxStruct] etc are for.
     #[inline]
     pub unsafe fn downcast_mut<T: 'static>(&mut self) -> &mut T {
-        // For now this if condition should become const for each T and thus should get compiled away
         if is_inlinable::<T, N>() {
-            let cast_self: &mut InlineBox<T, N> = mem::transmute(self);
-            cast_self.downcast_mut()
+            &mut *(self.bytes.as_mut_ptr() as *mut T)
         } else {
-            let cast_self: &mut PtrBox<T, N> = mem::transmute(self);
-            cast_self.downcast_mut()
+            let ptr = self.bytes[0].assume_init() as *mut T;
+            &mut *ptr
         }
     }
 
     #[inline]
     unsafe fn drop_typed<T: 'static>(&mut self) {
-        // For now this if condition should become const for each T and thus should get compiled away
         if is_inlinable::<T, N>() {
-            let cast_self: &mut InlineBox<T, N> = mem::transmute(self);
-            cast_self.drop_inner();
+            std::ptr::drop_in_place(self.bytes.as_mut_ptr() as *mut T);
         } else {
-            let cast_self: &mut PtrBox<T, N> = mem::transmute(self);
-            cast_self.drop_inner();
+            let ptr = self.bytes[0].assume_init() as *mut T;
+            drop(Box::from_raw(ptr));
         }
     }
 }
 
 /// Convenience struct for implementing Debug for ErasedBox, LeanBox and related types
-pub struct DebuggableErasedBox<const N: usize>(
-    ErasedBox<N>,
+pub struct DebuggableErasedBox<'a, const N: usize>(
+    &'a ErasedBox<N>,
     fn(&ErasedBox<N>, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error>,
 );
 
-impl<const N: usize> std::fmt::Debug for DebuggableErasedBox<N> {
+impl<const N: usize> std::fmt::Debug for DebuggableErasedBox<'_, N> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        (self.1)(&self.0, f)
+        (self.1)(self.0, f)
     }
-}
-
-pub trait DowncastOps<T: 'static> {
-    fn downcast_ref(&self) -> &T;
-    fn downcast_mut(&mut self) -> &mut T;
-}
-
-/// A Box that stores its type inline in its bytes
-/// Note that T stored as Phantom is more to make sure we know what T is at creation time and it is consistent with
-/// typed access for safety.
-/// This type should never be used directly; it is only safe to use it through [LeanBox] / [ErasedLeanBox] etc.
-/// However, since it is created with a certain type, its accesses are safe so long as the same type is used for access.
-struct InlineBox<T: 'static, const N: usize = 4> {
-    bytes: [u64; N],
-    _phantom: PhantomData<T>,
-}
-
-/// Initializes buffer to the bytes in data.  Must know what you are doing.  Only safe if you guarantee T size is less than the buffer,
-/// and that moving the data makes sense ie within the confines of a LeanBox which is going to manage any heap memory and drop things
-/// safely.  This is why this function is marked unsafe.
-#[inline]
-unsafe fn init_inline_byte_buffer<T: 'static>(buffer: &mut [u64], data: T) {
-    let my_bytes = (&mut buffer[0]) as *mut u64 as *mut u8;
-    let source = (&data) as *const T as *const u8;
-
-    // The use of this is contingent on data len being less than N*(sizeof u64), which should be guaranteed through ErasedBox.
-    std::ptr::copy_nonoverlapping(source, my_bytes, mem::size_of::<T>());
-
-    // IMPORTANT!  mem::forget() prevents data from being dropped at the end of this function, because this function
-    // consumes data.  If this is not done then non-Copy things that allocate, such as String, will drop and deallocate
-    // their data at the end.  We don't want that, because we are holding the object.
-    mem::forget(data);
-}
-
-impl<T: 'static, const N: usize> InlineBox<T, N> {
-    #[allow(dead_code)]
-    #[inline]
-    pub fn new(data: T) -> Self {
-        // NOTE: we cannot just assign using a mutable ref, because that causes the previous "value" to be dropped, and
-        // the bytes before might not be valid, like when we initially assign something....
-        // eg: bytes is [0, 0, 0, 0, ... ], and the transmute causes those zero bytes to be interpreted as T, but obviously
-        //     that is invalid.
-        let mut me = Self {
-            bytes: [0u64; N],
-            _phantom: PhantomData,
-        };
-        unsafe {
-            init_inline_byte_buffer(&mut me.bytes[..], data);
-        }
-        me
-    }
-
-    /// Note: originally we implemented Drop for this type, but unfortunately the Drop API takes ownership and is not friendly for
-    /// implementing custom Drop functionality for enclosing types.  So instead we are implementing this drop_inner method, which
-    /// drops the inner type and causes the value to be unusable afterwards.  Use carefully!
-    #[inline]
-    pub fn drop_inner(&mut self) {
-        // safe because we're just dropping it.  Also this would only be used if type fits in inline.
-        let value = unsafe { std::ptr::read_unaligned(self.bytes.as_ptr() as *const T) };
-        drop(value);
-    }
-}
-
-impl<T: 'static, const N: usize> DowncastOps<T> for InlineBox<T, N> {
-    #[inline]
-    fn downcast_ref(&self) -> &T {
-        // Safe because InlineBox has been created with a specific T and is only used when size of T is < N*8
-        unsafe { mem::transmute(&self.bytes) }
-    }
-
-    #[inline]
-    fn downcast_mut(&mut self) -> &mut T {
-        // Safe because InlineBox has been created with a specific T and is only used when size of T is < N*8
-        unsafe { mem::transmute(&mut self.bytes) }
-    }
-}
-
-/// A Box with N u64's that actually just stores a pointer to the heap
-/// This type should never be used directly; it is only safe to use it through [LeanBox] / [ErasedLeanBox] etc.
-/// However, since it is created with a certain type, its accesses are safe so long as the same type is used for access.
-struct PtrBox<T: 'static, const N: usize = 4> {
-    bytes: [u64; N],
-    _phantom: PhantomData<T>,
-}
-
-// Just like init_inline_byte_buffer, this fn also very unsafe ... it needs all the protections built into the various structs
-// using it like PtrBox, ErasedBox and LeanBox.  Actually it needs every layer for safety.
-#[inline]
-unsafe fn init_ptr_box_buffer<T: 'static>(ptr_buf: &mut u64, value: T) {
-    let boxed = Box::new(value);
-    let ptr: *mut T = Box::into_raw(boxed);
-    *ptr_buf = ptr as u64;
-}
-
-impl<T: 'static, const N: usize> PtrBox<T, N> {
-    // Pointers should never be initialized to null
-    #[allow(dead_code)]
-    #[inline]
-    pub fn new(value: T) -> Self {
-        assert!(!is_inlinable::<T, N>());
-        let mut bytes = [0u64; N];
-        #[cfg(target_pointer_width = "64")]
-        unsafe {
-            init_ptr_box_buffer(&mut bytes[0], value);
-        }
-        Self {
-            bytes,
-            _phantom: PhantomData,
-        }
-    }
-
-    /// Note: originally we implemented Drop for this type, but unfortunately the Drop API takes ownership and is not friendly for
-    /// implementing custom Drop functionality for enclosing types.  So instead we are implementing this drop_inner method, which
-    /// drops the inner type and causes the value to be unusable afterwards.  Use carefully!
-    #[inline]
-    pub fn drop_inner(&mut self) {
-        let _ = unsafe { Box::from_raw(self.bytes[0] as *mut T) };
-    }
-}
-
-impl<T: 'static, const N: usize> DowncastOps<T> for PtrBox<T, N> {
-    #[inline]
-    fn downcast_ref(&self) -> &T {
-        // Safe because PtrBox has been created with a specific T and is only used when !is_inlinable::<T, N>()
-        #[cfg(target_pointer_width = "64")]
-        let t_ptr = self.bytes[0] as *const T;
-        unsafe { &*t_ptr }
-    }
-
-    #[inline]
-    fn downcast_mut(&mut self) -> &mut T {
-        // Safe because PtrBox has been created with a specific T and is only used when !is_inlinable::<T, N>()
-        #[cfg(target_pointer_width = "64")]
-        let t_ptr = self.bytes[0] as *mut T;
-        unsafe { &mut *t_ptr }
-    }
-}
-
-/// This is a trait that is used for type-level programming - to determine whether to use an InlineBox or PtrBox depending
-/// statically on the type of T.
-#[allow(dead_code)]
-trait IsBoxInlinable<const INLINABLE: bool, T: 'static, const N: usize> {
-    type BoxType: DowncastOps<T>;
-}
-
-impl<T: 'static, const N: usize> IsBoxInlinable<true, T, N> for () {
-    type BoxType = InlineBox<T, N>;
-}
-
-impl<T: 'static, const N: usize> IsBoxInlinable<false, T, N> for () {
-    type BoxType = PtrBox<T, N>;
-}
-
-/// Magic macro that "computes" a type based on the size and alignment of T compared to N.
-/// If T is less than or equal to N * 8 and aligned to at most 8 bytes, then it is inlinable.
-/// We use the trait `IsBoxInlinable` to figure out the type we really need.
-/// Unfortunately, unless you are on nightly T and N parameters cannot be generic right now.  Could try some
-/// feature flags: #![feature(const_generics)]
-/// #![feature(const_evaluatable_checked)]
-#[macro_export]
-macro_rules! get_box_type_for_T {
-    ($typ:ty, $n:expr) => {
-        <() as IsBoxInlinable<
-            {
-                std::mem::size_of::<$typ>() <= $n * 8
-                    && std::mem::align_of::<$typ>() <= std::mem::align_of::<u64>()
-            },
-            $typ,
-            $n,
-        >>::BoxType
-    };
 }
 
 #[cfg(test)]

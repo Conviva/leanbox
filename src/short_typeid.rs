@@ -1,9 +1,43 @@
-use std::{any::TypeId, mem};
+use std::{
+    any::TypeId,
+    hash::{Hash, Hasher},
+    mem,
+};
 
 const IS_DROP_NEEDS_CLONE: u64 = 0x8000_0000_0000_0000;
 
+/// Minimal zero-cost XOR hasher to fold [`TypeId`] down to 64 bits in safe Rust without
+/// relying on `TypeId`'s unstable internal memory layout.
+struct TypeIdXorHasher(u64);
+
+impl Hasher for TypeIdXorHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut buf = [0u8; 8];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            self.0 ^= u64::from_ne_bytes(buf);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 ^= i;
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.0 ^= (i >> 64) as u64 ^ (i as u64);
+    }
+}
+
 /// A "short" TypeID
-/// The idea here is to use just the first 64 bits of the 128-bit TypeID, to save space.
+/// The idea here is to fold the TypeID down to 64 bits to save space.
 /// One saves space for a really really tiny risk of a collision in types.
 /// In addition, we use the MSB to store whether the erased representation needs Drop/Clone
 /// (either because `T` itself needs `Drop`, or because `T` is heap-allocated in a `PtrBox`).
@@ -13,8 +47,8 @@ const IS_DROP_NEEDS_CLONE: u64 = 0x8000_0000_0000_0000;
 pub struct ShortTypeId(pub(crate) u64);
 
 // We implement Hash manually to ensure we can use nohash_hash, ie directly write the u64 into the hasher
-impl std::hash::Hash for ShortTypeId {
-    fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+impl Hash for ShortTypeId {
+    fn hash<H: Hasher>(&self, hasher: &mut H) {
         hasher.write_u64(self.0)
     }
 }
@@ -30,12 +64,12 @@ impl ShortTypeId {
 
     /// Computes the [`ShortTypeId`] for `T` stored in an `ErasedBox<N>`.
     /// The MSB is set whenever `T` needs `Drop` OR `!is_inlinable::<T, N>()` (meaning `ErasedBox<N>`
-    /// stores a heap `PtrBox` that must be cloned/dropped via `TypeMetadata` rather than `memcpy`).
+    /// stores a heap `Box` pointer that must be cloned/dropped via `TypeMetadata` rather than `memcpy`).
     #[inline]
     pub fn of_for_n<T: 'static, const N: usize>() -> Self {
-        let full_typeid: u128 = unsafe { mem::transmute(TypeId::of::<T>()) };
-        // XOR upper and lower 64 bits for more entropy and uniqueness
-        let short_bits = (full_typeid >> 64) as u64 ^ (full_typeid as u64);
+        let mut hasher = TypeIdXorHasher(0);
+        TypeId::of::<T>().hash(&mut hasher);
+        let short_bits = hasher.finish();
         if mem::needs_drop::<T>() || !crate::is_inlinable::<T, N>() {
             Self(short_bits | IS_DROP_NEEDS_CLONE)
         } else {
@@ -51,7 +85,7 @@ impl ShortTypeId {
     }
 
     /// Returns true if the `ErasedBox` for this type requires calling `drop_fn` / `clone_fn`
-    /// (either `T` implements `Drop` or `T` is heap-boxed in `PtrBox`).
+    /// (either `T` implements `Drop` or `T` is heap-boxed).
     #[inline]
     pub fn is_drop_clone(&self) -> bool {
         (self.0 & IS_DROP_NEEDS_CLONE) != 0
@@ -79,9 +113,10 @@ mod tests {
         let id_str = ShortTypeId::of::<String>();
         check!(id_str.is_copy() == false);
         check!(id_str.is_drop_clone() == true);
+        check!(id_i64 != id_str);
 
         // Over-aligned Copy types (align 16 > 8) and oversized Copy types (> N * 8)
-        // live in PtrBox on the heap, so their ErasedBox is NOT bitwise-Copy.
+        // live on the heap, so their ErasedBox is NOT bitwise-Copy.
         let id_i128 = ShortTypeId::of::<i128>();
         check!(id_i128.is_copy() == false);
         check!(id_i128.is_drop_clone() == true);
@@ -90,7 +125,7 @@ mod tests {
         check!(id_large_arr.is_copy() == false);
         check!(id_large_arr.is_drop_clone() == true);
 
-        // (u64, u64) is 16 bytes, align 8: inline-Copy at N=2, PtrBox (needs drop/clone) at N=1
+        // (u64, u64) is 16 bytes, align 8: inline-Copy at N=2, heap-boxed (needs drop/clone) at N=1
         let id_pair_n2 = ShortTypeId::of_for_n::<(u64, u64), 2>();
         check!(id_pair_n2.is_copy() == true);
         let id_pair_n1 = ShortTypeId::of_for_n::<(u64, u64), 1>();

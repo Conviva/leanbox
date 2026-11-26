@@ -9,8 +9,8 @@ use std::{fmt::Formatter, mem, sync::Arc};
 use shared_vector::AtomicSharedVector;
 
 use crate::{
-    short_typeid::ShortTypeId, type_registry::TypeRegistry, DebuggableErasedBox, ErasedBox,
-    LeanBoxWithMeta, TypeMetadata, DEFAULT_N,
+    field_fns_for, short_typeid::ShortTypeId, type_registry::TypeRegistry, DebuggableErasedBox,
+    ErasedBox, FieldFns, LeanBoxWithMeta, TypeMetadata, DEFAULT_N,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -208,7 +208,7 @@ impl<const N: usize> BoxStructOps<(), N> for RegistryBoxStruct<N> {
             (unsafe { ErasedBox::copy_from(erased_box) }, *type_id)
         } else {
             self.registry
-                .with_meta(*type_id, |meta| ((meta.clone_fn)(erased_box), *type_id))
+                .with_meta(*type_id, |meta| ((meta.fns.clone_fn)(erased_box), *type_id))
         }
     }
 
@@ -245,7 +245,7 @@ impl<const N: usize> BoxStructOps<(), N> for RegistryBoxStruct<N> {
             // At this point, type ID is same as what we already have, so meta should be in TypeRegistry
             if typeid.is_drop_clone() {
                 self.registry.with_meta(typeid, |meta| {
-                    (meta.drop_fn)(&mut self.items[my_index].0);
+                    (meta.fns.drop_fn)(&mut self.items[my_index].0);
                 });
             }
             self.items[my_index] = (cloned_box, typeid);
@@ -344,16 +344,11 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
         &self,
         index: usize,
         prefix: &str,
-    ) -> Option<(String, DebuggableErasedBox<N>)> {
+    ) -> Option<(String, DebuggableErasedBox<'_, N>)> {
         let erased = self.erased_box_at(index);
         self.type_meta_at(index).map(|meta| {
             let key = format!("{} {}: {}", prefix, index, meta.type_name);
-            // Safety: we know debug_fn is from meta attached to the type_id of this ErasedBox, so its fine
-            // Also we copy the erased box because the DebuggableErasedBox will just be dropped quickly
-            (
-                key,
-                DebuggableErasedBox(unsafe { ErasedBox::copy_from(erased) }, meta.debug_fn),
-            )
+            (key, DebuggableErasedBox(erased, meta.debug_fn))
         })
     }
 
@@ -476,10 +471,10 @@ impl<const N: usize> Drop for RegistryBoxStruct<N> {
     fn drop(&mut self) {
         let types = self.registry.types.load();
         for (erased, type_id) in self.items.iter_mut() {
-            // Call drop function but only if item is not Copy
+            // Call drop function but only if item is not inline-Copy
             if type_id.is_drop_clone() {
                 let meta = types.get(type_id).expect("Unregistered type ID");
-                (meta.drop_fn)(erased)
+                (meta.fns.drop_fn)(erased)
             }
         }
     }
@@ -496,7 +491,7 @@ impl<const N: usize> Clone for RegistryBoxStruct<N> {
                     (unsafe { ErasedBox::copy_from(erased) }, *type_id)
                 } else {
                     let meta = types.get(type_id).expect("Unregistered type ID");
-                    ((meta.clone_fn)(erased), *type_id)
+                    ((meta.fns.clone_fn)(erased), *type_id)
                 }
             })
             .collect();
@@ -510,24 +505,33 @@ impl<const N: usize> Clone for RegistryBoxStruct<N> {
 struct ImBoxStructField<const N: usize = DEFAULT_N> {
     erased: ErasedBox<N>,
     type_id: ShortTypeId,
-    clone_fn: fn(&ErasedBox<N>) -> ErasedBox<N>,
+    fns: &'static FieldFns<N>,
 }
 
 impl<const N: usize> Clone for ImBoxStructField<N> {
     fn clone(&self) -> Self {
         if self.type_id.is_copy() {
-            // OK to use unsafe because we have verified type is Copy
+            // OK to use unsafe because we have verified type is inline and Copy
             Self {
                 erased: unsafe { ErasedBox::copy_from(&self.erased) },
                 type_id: self.type_id,
-                clone_fn: self.clone_fn,
+                fns: self.fns,
             }
         } else {
             Self {
-                erased: (self.clone_fn)(&self.erased),
+                erased: (self.fns.clone_fn)(&self.erased),
                 type_id: self.type_id,
-                clone_fn: self.clone_fn,
+                fns: self.fns,
             }
+        }
+    }
+}
+
+impl<const N: usize> Drop for ImBoxStructField<N> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.type_id.is_drop_clone() {
+            (self.fns.drop_fn)(&mut self.erased);
         }
     }
 }
@@ -610,12 +614,11 @@ impl<C: Clone, const N: usize> RegistryImBoxStruct<C, N> {
         let new_index = self.items.len();
         let type_id = ShortTypeId::of_for_n::<T, N>();
         self.registry.ensure_has_type::<T>(meta);
-        let type_meta = TypeMetadata::init_from_type::<T>(());
         let erased = ErasedBox::new(value);
         self.items.push(ImBoxStructField {
             erased,
             type_id,
-            clone_fn: type_meta.clone_fn,
+            fns: field_fns_for::<T, N>(),
         });
         new_index
     }
@@ -683,6 +686,7 @@ impl<C: Clone, const N: usize> RegistryImBoxStruct<C, N> {
     pub fn new_field_from_leanbox(&mut self, mut leanbox: LeanBoxWithMeta<C, N>) -> usize {
         let new_index = self.items.len();
         let type_id = leanbox.type_id;
+        let fns = leanbox.type_meta.fns;
         self.registry
             .ensure_has_id_and_meta(type_id, || leanbox.type_meta.clone());
         // NOTE: this is so we can move the value out of inner.  In theory we could just to a memcpy but then
@@ -691,7 +695,7 @@ impl<C: Clone, const N: usize> RegistryImBoxStruct<C, N> {
         self.items.push(ImBoxStructField {
             erased,
             type_id,
-            clone_fn: leanbox.type_meta.clone_fn,
+            fns,
         });
 
         // IMPORTANT!  mem::forget() prevents leanbox from being dropped at the end of this function, because this
@@ -737,8 +741,13 @@ impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> 
 
     #[inline]
     fn cloned_box_and_id_at(&self, index: usize) -> (ErasedBox<N>, ShortTypeId) {
-        let cloned = self.items[index].clone();
-        (cloned.erased, cloned.type_id)
+        let field = &self.items[index];
+        let cloned_erased = if field.type_id.is_copy() {
+            unsafe { ErasedBox::copy_from(&field.erased) }
+        } else {
+            (field.fns.clone_fn)(&field.erased)
+        };
+        (cloned_erased, field.type_id)
     }
 
     #[inline]
@@ -754,11 +763,11 @@ impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> 
     ) -> usize {
         let new_index = self.items.len();
         let (cloned_box, typeid) = other.cloned_box_and_id_at(other_slot);
-        let clone_fn = self.registry.with_meta(typeid, |meta| meta.clone_fn);
+        let fns = self.registry.with_meta(typeid, |meta| meta.fns);
         self.items.push(ImBoxStructField {
             erased: cloned_box,
             type_id: typeid,
-            clone_fn,
+            fns,
         });
         new_index
     }
@@ -779,38 +788,17 @@ impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> 
             if typeid != expected_typeid {
                 return Err(BoxStructErr::TypeMismatch(expected_typeid, typeid));
             }
-            // Here we check whether the type has a clone function or not, we only clone this
-            // field if the clone function is available.
             if let Some(meta) = self.registry.types.load().get(&typeid) {
-                // First drop existing field, if item needs to have drop called.
-                // This is necessary because ImBoxStructField does not implement Drop.
-                if typeid.is_drop_clone() {
-                    (meta.drop_fn)(&mut self.items[my_index].erased);
-                }
+                // Assigning over self.items[my_index] detaches via Copy-on-Write if shared
+                // and automatically drops the previous ImBoxStructField.
                 self.items[my_index] = ImBoxStructField {
                     erased: cloned_box,
                     type_id: typeid,
-                    clone_fn: meta.clone_fn,
+                    fns: meta.fns,
                 };
                 Ok(())
             } else {
                 Err(BoxStructErr::UnregisteredTypeId(typeid))
-            }
-        }
-    }
-}
-
-impl<C: Clone, const N: usize> Drop for RegistryImBoxStruct<C, N> {
-    fn drop(&mut self) {
-        // Important! Only drop if this is the last copy
-        if self.items.is_unique() {
-            let types = self.registry.types.load();
-            for field in self.items.iter_mut() {
-                if field.type_id.is_drop_clone() {
-                    // Call drop function if type needs drop.
-                    let meta = types.get(&field.type_id).expect("Unregistered type ID");
-                    (meta.drop_fn)(&mut field.erased)
-                }
             }
         }
     }
@@ -1058,5 +1046,40 @@ mod tests {
         *im.safe_get_mut::<i128>(1).unwrap() = -999;
         check!(im_clone.safe_get_ref::<[u64; 8]>(0).unwrap()[0] == 7);
         check!(im_clone.safe_get_ref::<i128>(1) == Some(&42));
+    }
+
+    #[derive(Copy, Clone, Debug, PartialEq)]
+    struct PaddedCopy(u8, u64);
+
+    #[test]
+    fn test_registry_im_struct_concurrent_drop_and_padded_copy() {
+        use std::sync::Barrier;
+
+        let tracked = Arc::new("concurrent_drop_payload".to_string());
+        for _ in 0..50 {
+            let mut base: RegistryImBoxStruct<()> = RegistryImBoxStruct::new(REGISTRY.clone());
+            check!(base.init_new_field(tracked.clone(), &()) == 0);
+            check!(base.init_new_field(PaddedCopy(3, 99), &()) == 1);
+
+            let threads = 8;
+            let barrier = Arc::new(Barrier::new(threads));
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    let c = base.clone();
+                    let b = barrier.clone();
+                    std::thread::spawn(move || {
+                        check!(c.safe_get_ref::<PaddedCopy>(1) == Some(&PaddedCopy(3, 99)));
+                        b.wait();
+                        drop(c);
+                    })
+                })
+                .collect();
+            drop(base);
+            for h in handles {
+                h.join().unwrap();
+            }
+            // Every clone must have dropped the underlying Arc exactly once when the last ref released
+            check!(Arc::strong_count(&tracked) == 1);
+        }
     }
 }
