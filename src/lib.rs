@@ -18,7 +18,6 @@
 //! There are a couple of different variants:
 //! - [`LeanBox`] stores metadata and type info inline for each box - faster but uses more space
 //! - [`LeanBoxWithMeta`] - variant that allows you to store a custom metadata struct for each stored type
-//! - `RegistryLeanBox` - must register (via attr macro) all possible types ahead of time.  Uses registry, a bit slower but saves space
 //!
 //! The types use a common parameter N, which is the number of u64 or 8-byte units to use as the base size of each box.
 //! What common types can be inlined with various N?
@@ -48,7 +47,6 @@
 //! LeanBoxes together into a runtime-configurable Struct type!   See the following types:
 //!
 //! - [boxstruct::RegistryBoxStruct]
-//! - [boxstruct::SharedSchemaBoxStruct]
 //! - [boxstruct::RegistryImBoxStruct] - immutable BoxStruct with cheap cloning and type registry
 //!
 //! Using a registry saves metadata space for each element so it is just per type, for a bit slower cloning and

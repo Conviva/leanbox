@@ -13,7 +13,7 @@ use std::{any::Any, sync::Arc};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use flexstr::shared_str;
 use leanbox::{
-    boxstruct::{RegistryBoxStruct, RegistryImBoxStruct, SharedSchemaBoxStruct},
+    boxstruct::{RegistryBoxStruct, RegistryImBoxStruct},
     BoxStructOps, LeanBox, TypeRegistry,
 };
 use once_cell::sync::Lazy;
@@ -134,24 +134,6 @@ fn imboxstruct_clone_and_drop(c: &mut Criterion) {
     );
 }
 
-fn shared_schema_boxstruct_fibonacci(c: &mut Criterion) {
-    let mut group = c.benchmark_group("SharedSchemaBoxStruct<(), 3>");
-    group.throughput(Throughput::Elements(1));
-    group.bench_function("fibonacci u64", |b| {
-        let boxes = [LeanBox::<3>::new(1u64), LeanBox::<3>::new(1u64)];
-        let mut s = SharedSchemaBoxStruct::from_leanboxes(&boxes[..]);
-
-        b.iter(|| {
-            let a = *(s.safe_get_ref::<u64>(0).expect("Wrong type reading a"));
-            let b = *(s.safe_get_ref::<u64>(1).expect("Wrong type reading b"));
-            let sum = a + b;
-            s.safe_set(0, b).expect("Cannot write to a");
-            s.safe_set(1, sum).expect("Cannot write to b");
-        })
-    });
-    group.finish();
-}
-
 fn boxdynany_fibonacci(c: &mut Criterion) {
     let mut group = c.benchmark_group("Box<dyn Any>");
     group.throughput(Throughput::Elements(1));
@@ -179,7 +161,6 @@ criterion_group!(
     registryboxstruct_clone_and_drop,
     imboxstruct_fibonacci,
     imboxstruct_clone_and_drop,
-    shared_schema_boxstruct_fibonacci,
     boxdynany_fibonacci
 );
 
