@@ -7,7 +7,7 @@ const IS_DROP_NEEDS_CLONE: u64 = 0x8000_0000_0000_0000;
 /// One saves space for a really really tiny risk of a collision in types.
 /// In addition, we use the MSB to store whether a type needs Drop (ie is not Copy).
 /// From the Rust docs itself: Copy and Drop are exclusive.
-/// https://doc.rust-lang.org/std/ops/trait.Drop.html#copy-and-drop-are-exclusive
+/// <https://doc.rust-lang.org/std/ops/trait.Drop.html#copy-and-drop-are-exclusive>
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct ShortTypeId(pub(crate) u64);
 

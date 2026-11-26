@@ -1,4 +1,4 @@
-//! LeanBox - a faster, inlinable/memory-efficient `Box<dyn Any>/Box<dyn T>` that supports Clone + dispatch.
+//! LeanBox - a faster, inlinable/memory-efficient `Box<dyn Any>/Box<dyn T>` that supports Clone, Debug, and dispatch.
 //!
 //! A good choice for applications such as interpreters, data pipelines, databases, and many others that need a Box type
 //! capable of supporting multiple underlying types, but want to improve on the downsides of `Box<dyn Any>`.
@@ -6,8 +6,11 @@
 //! - Very fast type checking - no need for dynamic dispatch
 //! - Does not use extra space to store inline flag
 //! - Fixed type at creation time, cannot change the type later
+//! - Just like `Box<dyn Any>`, supports a variable number of types
 //! - Support for Clone and Debug
 //! - Support for fast "dynamic dispatch" using `dispatch()` methods, if the types are known ahead of time
+//!
+//! I do not believe there are any other crates out there that combines memory, type-checking, and dispatch efficiency, plus dynamic structs, into one crate.
 //!
 //! Sorry, due to the type checking used, only static types (ie no refs or pointers with non-static lifetimes) are
 //! allowed.
@@ -15,7 +18,7 @@
 //! There are a couple of different variants:
 //! - [`LeanBox`] stores metadata and type info inline for each box - faster but uses more space
 //! - [`LeanBoxWithMeta`] - variant that allows you to store a custom metadata struct for each stored type
-//! - [`RegistryLeanBox`] - must register (via attr macro) all possible types ahead of time.  Uses registry, a bit slower but saves space
+//! - `RegistryLeanBox` - must register (via attr macro) all possible types ahead of time.  Uses registry, a bit slower but saves space
 //!
 //! The types use a common parameter N, which is the number of u64 or 8-byte units to use as the base size of each box.
 //! What common types can be inlined with various N?
@@ -86,7 +89,7 @@
 //! `typed_dispatcher!` generates very fast match-style dispatchers, similar to the approach taken by `enum_dispatch`
 //! crate.
 //! For now, however, types that are not known by the macro will panic.  In the future, it might be possible to fall
-//! back on [TypedRegistry] custom metadata.  It is also possible to define your own dispatcher function.
+//! back on [TypeRegistry] custom metadata.  It is also possible to define your own dispatcher function.
 //!
 //!   Since this is a macro, it is MUCH more flexible than Rust `dyn` dynamic dispatch, where trait methods
 //!   need to be "object safe".  For example, function signatures using generics like
@@ -99,8 +102,20 @@
 //!
 //! ## Development notes
 //!
-//! Please keep this crate aimed for open source.
-//! Please run `cargo readme > README.md` to regenerate the README and keep it in sync with this lib doc.
+//! Run `cargo readme > README.md` to regenerate the README and keep it in sync with this lib doc.
+//!
+//! ## Contributors
+//!
+//! Thanks to everyone who contributed to leanbox during its development:
+//!
+//! - Evan Chan ([@velvia](https://github.com/velvia))
+//! - Qichu Gong ([@pupucat](https://github.com/pupucat))
+//! - Yunan Zhao ([@yzhaoconviva](https://github.com/yzhaoconviva))
+//! - Gaoxiang Zhang ([@zanoes](https://github.com/zanoes))
+//! - Zaid Humayun ([@redixhumayun](https://github.com/redixhumayun))
+//! - Chenqi Liu ([@CLiu5966](https://github.com/CLiu5966))
+//! - Debasish Ghosh
+//! - Sherif Ebady
 //!
 pub mod boxstruct;
 pub mod short_typeid;
@@ -252,7 +267,7 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     }
 
     /// Gets an immutable reference to the value, or None if the type does not match.
-    /// This is the same API as for Box<dyn Any> but with no dynamic dispatch, and uses a very efficient
+    /// This is the same API as for `Box<dyn Any>` but with no dynamic dispatch, and uses a very efficient
     /// [ErasedBox] under the hood.
     /// Note that Rust optimizes size of `Option<&T>` to a single pointer (8 bytes on most platforms) as
     /// null pointers are not possible so Option uses null to store None.
@@ -438,9 +453,9 @@ macro_rules! typed_zip_dispatcher {
 }
 
 /// This is a core abstraction but is not meant to be a user-facing type.  It provides a "type-erased" Box, which can be
-/// inlinable to save on allocations and for speed.  Using type programming and the [IsBoxInlinable] trait, we
-/// statically determine, for each T, whether the Box, when it is initialized with a type T, should be an [InlineBox] or
-/// a [PtrBox]. This allows for extremely fast access to the type with no branches, pretty much as fast as a direct &T.
+/// inlinable to save on allocations and for speed.  Using type programming and the `IsBoxInlinable` trait, we
+/// statically determine, for each T, whether the Box, when it is initialized with a type T, should be an `InlineBox` or
+/// a `PtrBox`. This allows for extremely fast access to the type with no branches, pretty much as fast as a direct &T.
 ///
 /// This type is NOT safe to use by itself.  The reason is that it does not keep track of T or do any type checking;
 /// that is left to a container type like [LeanBox].  Thus, this type is at the core and when surrounded with proper
@@ -705,7 +720,7 @@ impl<T: 'static, const N: usize> IsBoxInlinable<false, T, N> for () {
 }
 
 /// Magic macro that "computes" a type based on the size of T compared to N.
-/// If T is less than or equal to N * 8, then it is inlinable.  We use the trait [IsBoxInlinable] to
+/// If T is less than or equal to N * 8, then it is inlinable.  We use the trait `IsBoxInlinable` to
 /// figure out the type we really need
 /// Unfortunately, unless you are on nightly T and N parameters cannot be generic right now.  Could try some
 /// feature flags: #![feature(const_generics)]

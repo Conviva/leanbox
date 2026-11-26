@@ -1,4 +1,4 @@
-//! A registry for type metadata, for use with [leanbox::RegistryBoxStruct] and others.
+//! A registry for type metadata, for use with [crate::RegistryBoxStruct] and others.
 //!
 use std::any::type_name;
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ impl<C: Clone + Debug, const N: usize> Debug for TypeRegistry<C, N> {
             stringify!(N)
         ));
         for (k, v) in self.types.load().iter() {
-            s.field(&format!("{:#02x} -> {}", k.0, v.type_name), &v.custom_meta);
+            s.field(&format!("{:#x} -> {}", k.0, v.type_name), &v.custom_meta);
         }
         s.finish()
     }

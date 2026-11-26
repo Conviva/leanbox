@@ -74,7 +74,7 @@ impl<const N: usize> RegistryBoxStruct<N> {
 
     /// Returns the static type name at a particular slot.
     /// Panics if slot number is incorrect.
-    /// Returns "<Unknown>" if the type ID is not in the registry.
+    /// Returns `"<Unknown>"` if the type ID is not in the registry.
     #[inline]
     pub fn expected_type_at(&self, slot: usize) -> &'static str {
         self.registry
@@ -364,11 +364,11 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     ///
     /// The function needs to return the same result for any ID.
     ///
-    /// The easiest way to make this work is with the [`typed_dispatcher!`] macro, which can call a method or do
+    /// The easiest way to make this work is with the [`crate::typed_dispatcher!`] macro, which can call a method or do
     /// something with each underlying type when given a specific list of types, and generates the function input.
     /// Using this macro results in an extremely fast match-based dispatch, similar to enum_dispatch.
     ///
-    /// See [`LeanBox::dispatch`] for an example.
+    /// See [`crate::LeanBox::dispatch`] for an example.
     #[inline]
     fn dispatch_at<F, O>(&self, f: F, index: usize) -> O
     where
@@ -387,7 +387,7 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     /// - We might be able to do something more optimal than collecting into a Vec, such as filtering or counting,
     ///   or joining into a string.
     ///
-    /// The easiest way to make this work is with the [`typed_dispatcher!`] macro, which can call a method or do
+    /// The easiest way to make this work is with the [`crate::typed_dispatcher!`] macro, which can call a method or do
     /// something with each underlying type when given a specific list of types, and generates the function input.
     /// Using this macro results in an extremely fast match-based dispatch, similar to enum_dispatch.
     ///
@@ -426,7 +426,7 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     /// - We might be able to do something more optimal than collecting into a Vec, such as filtering or counting,
     ///   or checking a serializer function Result type for an Err.
     ///
-    /// The easiest way to make this work is with the [`typed_dispatcher!`] macro, which can call a method or do
+    /// The easiest way to make this work is with the [`crate::typed_dispatcher!`] macro, which can call a method or do
     /// something with each underlying type when given a specific list of types, and generates the function input.
     /// Using this macro results in an extremely fast match-based dispatch, similar to enum_dispatch.
     #[inline]
@@ -586,7 +586,7 @@ impl<C: Clone, const N: usize> RegistryImBoxStruct<C, N> {
 
     /// Returns the static type name at a particular slot.
     /// Panics if slot number is incorrect.
-    /// Returns "<Unknown>" if the type ID is not in the registry.
+    /// Returns `"<Unknown>"` if the type ID is not in the registry.
     #[inline]
     pub fn expected_type_at(&self, slot: usize) -> &'static str {
         self.registry
