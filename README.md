@@ -22,25 +22,27 @@ There are a couple of different variants:
 - [`LeanBoxWithMeta`] - variant that allows you to store a custom metadata struct for each stored type
 
 The types use a common parameter N, which is the number of u64 or 8-byte units to use as the base size of each box.
+Types up to `N * 8` bytes with alignment `<= 8` are stored inline; larger or over-aligned types (such as `u128`/`i128`)
+automatically fall back to heap allocation.
 What common types can be inlined with various N?
-- N=1: u64 and smaller things
-- N=2: u128, &'static str
-- N=3: String and most alternative string types, Vec
+- N=1: `u64`, `i64`, `f64`, `bool`, and smaller primitives/structs
+- N=2: `&'static str`, `Option<u64>`, `Arc<str>`, `Duration`
+- N=3: `String` and most alternative string types, `Vec`
 
 ### Getting Started
 
 Getting started is very easy.  This creates a [LeanBox] with a default N of 3, enough to inline Strings:
 ```rust
 use leanbox::LeanBox;
-let lb: LeanBox = LeanBox::new(-11i128);
-assert!(lb.downcast_ref::<i128>() == Some(&-11));
+let lb: LeanBox = LeanBox::new("hello".to_string());
+assert_eq!(lb.downcast_ref::<String>(), Some(&"hello".to_string()));
 ```
 
 Note that the type annotation is needed to avoid specifying N, although you can specify it manually:
 ```rust
 use leanbox::LeanBox;
-let lb = LeanBox::<3>::new(-11i128);
-assert!(lb.downcast_ref::<i128>() == Some(&-11));
+let lb = LeanBox::<3>::new("hello".to_string());
+assert_eq!(lb.downcast_ref::<String>(), Some(&"hello".to_string()));
 ```
 
 ### Dynamic Structs

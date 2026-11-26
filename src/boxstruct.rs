@@ -86,7 +86,7 @@ impl<const N: usize> RegistryBoxStruct<N> {
     #[inline]
     pub fn init_new_field<T: 'static + Clone + std::fmt::Debug>(&mut self, value: T) -> usize {
         let new_index = self.len();
-        let type_id = ShortTypeId::of::<T>();
+        let type_id = ShortTypeId::of_for_n::<T, N>();
         self.registry.ensure_has_type::<T>(&());
         let erased = ErasedBox::new(value);
         self.items.push((erased, type_id));
@@ -141,8 +141,8 @@ impl<const N: usize> RegistryBoxStruct<N> {
         }
         if index1 < self.len()
             && index2 < self.len()
-            && self.type_id_at(index1) == ShortTypeId::of::<S>()
-            && self.type_id_at(index2) == ShortTypeId::of::<T>()
+            && self.type_id_at(index1) == ShortTypeId::of_for_n::<S, N>()
+            && self.type_id_at(index2) == ShortTypeId::of_for_n::<T, N>()
         {
             // Split at mut for items to get around borrow checker.  Independent mutation is OK.
             // Safe because we are checking the type
@@ -303,7 +303,7 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     /// Note the return value is only a pointer width sized due to Rust nullable enum optimization
     #[inline]
     fn safe_get_ref<T: 'static>(&self, index: usize) -> Option<&T> {
-        if index < self.len() && self.type_id_at(index) == ShortTypeId::of::<T>() {
+        if index < self.len() && self.type_id_at(index) == ShortTypeId::of_for_n::<T, N>() {
             // Safe because we are checking the type
             return Some(unsafe { self.erased_box_at(index).downcast_ref::<T>() });
         }
@@ -314,7 +314,7 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     /// Note the return value is only a pointer width sized due to Rust nullable enum optimization
     #[inline]
     fn safe_get_mut<T: 'static>(&mut self, index: usize) -> Option<&mut T> {
-        if index < self.len() && self.type_id_at(index) == ShortTypeId::of::<T>() {
+        if index < self.len() && self.type_id_at(index) == ShortTypeId::of_for_n::<T, N>() {
             // Safe because we are checking the type
             return Some(unsafe { self.erased_box_mut(index).downcast_mut::<T>() });
         }
@@ -324,7 +324,7 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     /// Sets a new value of type T at index, checking that the index is for type T
     #[inline]
     fn safe_set<T: 'static>(&mut self, index: usize, value: T) -> Option<()> {
-        if index < self.len() && self.type_id_at(index) == ShortTypeId::of::<T>() {
+        if index < self.len() && self.type_id_at(index) == ShortTypeId::of_for_n::<T, N>() {
             // Safe because we are checking the type
             unsafe {
                 let r = self.erased_box_mut(index).downcast_mut::<T>();
@@ -608,7 +608,7 @@ impl<C: Clone, const N: usize> RegistryImBoxStruct<C, N> {
         meta: &C,
     ) -> usize {
         let new_index = self.items.len();
-        let type_id = ShortTypeId::of::<T>();
+        let type_id = ShortTypeId::of_for_n::<T, N>();
         self.registry.ensure_has_type::<T>(meta);
         let type_meta = TypeMetadata::init_from_type::<T>(());
         let erased = ErasedBox::new(value);
@@ -1021,5 +1021,42 @@ mod tests {
         check!(Rc::strong_count(&str2) == 1);
         let_assert!(Some(new_str) = s.safe_get_ref::<Rc<&str>>(0));
         check!(new_str.deref() == &"from the river to the sea");
+    }
+
+    #[test]
+    fn test_registry_struct_overaligned_and_large_copy() {
+        // N=2 gives Vec<(ErasedBox<2>, ShortTypeId)> with 24-byte stride, so adjacent slots
+        // cannot both be 16-byte aligned inline; PtrBox fallback must keep both i128s aligned.
+        let reg2 = Arc::new(TypeRegistry::<(), 2>::new());
+        let mut s2_align: RegistryBoxStruct<2> = RegistryBoxStruct::new(reg2);
+        check!(s2_align.init_new_field(111i128) == 0);
+        check!(s2_align.init_new_field(222i128) == 1);
+        let r0 = s2_align.safe_get_ref::<i128>(0).unwrap();
+        let r1 = s2_align.safe_get_ref::<i128>(1).unwrap();
+        check!((r0 as *const i128 as usize) % std::mem::align_of::<i128>() == 0);
+        check!((r1 as *const i128 as usize) % std::mem::align_of::<i128>() == 0);
+        check!(*r0 == 111 && *r1 == 222);
+
+        // Large Copy ([u64; 8]) and over-aligned Copy (i128) live in PtrBox: cloning a
+        // RegistryBoxStruct or RegistryImBoxStruct must deep-clone the heap allocation, not alias it.
+        let mut s: RegistryBoxStruct = RegistryBoxStruct::new(REGISTRY.clone());
+        check!(s.init_new_field([7u64; 8]) == 0);
+        check!(s.init_new_field(42i128) == 1);
+        let s_clone = s.clone();
+
+        s.safe_get_mut::<[u64; 8]>(0).unwrap()[0] = 999;
+        *s.safe_get_mut::<i128>(1).unwrap() = -999;
+        check!(s_clone.safe_get_ref::<[u64; 8]>(0).unwrap()[0] == 7);
+        check!(s_clone.safe_get_ref::<i128>(1) == Some(&42));
+
+        let mut im: RegistryImBoxStruct<()> = RegistryImBoxStruct::new(REGISTRY.clone());
+        check!(im.init_new_field([7u64; 8], &()) == 0);
+        check!(im.init_new_field(42i128, &()) == 1);
+        let im_clone = im.clone();
+
+        im.safe_get_mut::<[u64; 8]>(0).unwrap()[0] = 999;
+        *im.safe_get_mut::<i128>(1).unwrap() = -999;
+        check!(im_clone.safe_get_ref::<[u64; 8]>(0).unwrap()[0] == 7);
+        check!(im_clone.safe_get_ref::<i128>(1) == Some(&42));
     }
 }

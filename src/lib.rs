@@ -20,25 +20,27 @@
 //! - [`LeanBoxWithMeta`] - variant that allows you to store a custom metadata struct for each stored type
 //!
 //! The types use a common parameter N, which is the number of u64 or 8-byte units to use as the base size of each box.
+//! Types up to `N * 8` bytes with alignment `<= 8` are stored inline; larger or over-aligned types (such as `u128`/`i128`)
+//! automatically fall back to heap allocation.
 //! What common types can be inlined with various N?
-//! - N=1: u64 and smaller things
-//! - N=2: u128, &'static str
-//! - N=3: String and most alternative string types, Vec
+//! - N=1: `u64`, `i64`, `f64`, `bool`, and smaller primitives/structs
+//! - N=2: `&'static str`, `Option<u64>`, `Arc<str>`, `Duration`
+//! - N=3: `String` and most alternative string types, `Vec`
 //!
 //! ## Getting Started
 //!
 //! Getting started is very easy.  This creates a [LeanBox] with a default N of 3, enough to inline Strings:
 //! ```
 //! use leanbox::LeanBox;
-//! let lb: LeanBox = LeanBox::new(-11i128);
-//! assert!(lb.downcast_ref::<i128>() == Some(&-11));
+//! let lb: LeanBox = LeanBox::new("hello".to_string());
+//! assert_eq!(lb.downcast_ref::<String>(), Some(&"hello".to_string()));
 //! ```
 //!
 //! Note that the type annotation is needed to avoid specifying N, although you can specify it manually:
 //! ```
 //! use leanbox::LeanBox;
-//! let lb = LeanBox::<3>::new(-11i128);
-//! assert!(lb.downcast_ref::<i128>() == Some(&-11));
+//! let lb = LeanBox::<3>::new("hello".to_string());
+//! assert_eq!(lb.downcast_ref::<String>(), Some(&"hello".to_string()));
 //! ```
 //!
 //! ## Dynamic Structs
@@ -135,6 +137,13 @@ pub use short_typeid::ShortTypeId;
 /// Three is a good number - allows you to inline string types natively.
 pub const DEFAULT_N: usize = 3;
 
+/// Returns true if `T` fits in `N * 8` bytes AND its alignment is at most `align_of::<u64>()` (8 bytes).
+/// Types that exceed either bound are heap-allocated via `PtrBox`.
+#[inline]
+pub(crate) const fn is_inlinable<T, const N: usize>() -> bool {
+    std::mem::size_of::<T>() <= N * 8 && std::mem::align_of::<T>() <= std::mem::align_of::<u64>()
+}
+
 /// Creates a default type registry with no custom metadata and DEFAULT_N
 pub fn default_type_registry() -> Arc<TypeRegistry<(), 3>> {
     Arc::new(TypeRegistry::<(), DEFAULT_N>::new())
@@ -217,7 +226,7 @@ impl<const N: usize> LeanBoxWithMeta<(), N> {
     #[inline]
     pub fn new<T: 'static + Clone + Debug>(value: T) -> Self {
         let meta = TypeMetadata::init_from_type::<T>(());
-        let type_id = ShortTypeId::of::<T>();
+        let type_id = ShortTypeId::of_for_n::<T, N>();
         Self {
             inner: ErasedBox::new(value),
             type_meta: meta,
@@ -228,11 +237,11 @@ impl<const N: usize> LeanBoxWithMeta<(), N> {
 
 impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     /// Initializes a new LeanBox to the owned value for type T.  The value will be transferred over, just like with `Box::new()`.
-    /// If the size of T fits within N*8 bytes, then the value is inlined and no further heap allocation is needed.
+    /// If the size of T fits within N*8 bytes and its alignment is at most 8 bytes, then the value is inlined and no further heap allocation is needed.
     #[inline]
     pub fn new_with_meta<T: 'static + Clone + Debug>(value: T, custom: C) -> Self {
         let meta = TypeMetadata::init_from_type::<T>(custom);
-        let type_id = ShortTypeId::of::<T>();
+        let type_id = ShortTypeId::of_for_n::<T, N>();
         Self {
             inner: ErasedBox::new(value),
             type_meta: meta,
@@ -256,7 +265,7 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     /// Convenience function - returns true if type ID in this box matches the type passed in
     #[inline]
     pub fn is<T: 'static>(&self) -> bool {
-        self.type_id == ShortTypeId::of::<T>()
+        self.type_id == ShortTypeId::of_for_n::<T, N>()
     }
 
     #[inline]
@@ -271,7 +280,7 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     /// null pointers are not possible so Option uses null to store None.
     #[inline]
     pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
-        if ShortTypeId::of::<T>() == self.type_id {
+        if ShortTypeId::of_for_n::<T, N>() == self.type_id {
             // OK: We did the type check to be sure the type is valid
             Some(unsafe { self.inner.downcast_ref() })
         } else {
@@ -291,7 +300,7 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     /// Gets a mutable reference to the value, or None if the type does not match
     #[inline]
     pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
-        if ShortTypeId::of::<T>() == self.type_id {
+        if ShortTypeId::of_for_n::<T, N>() == self.type_id {
             // OK: We did the type check to be sure the type is valid
             Some(unsafe { self.inner.downcast_mut() })
         } else {
@@ -412,9 +421,9 @@ impl<const N: usize, C> std::fmt::Debug for LeanBoxWithMeta<C, N> {
 macro_rules! typed_dispatcher {
     (|$r:ident| $dispatch_code:expr, $($typ:ty),+) => {{
         use $crate::{ShortTypeId, ErasedBox};
-        |id: ShortTypeId, erased: &ErasedBox| {
+        |id: ShortTypeId, erased: &ErasedBox<_>| {
             match id {
-                $(_ if id == ShortTypeId::of::<$typ>() => {
+                $(_ if id == ShortTypeId::of_erased::<$typ, _>(erased) => {
                     // This is safe as we have verified the type ID matches
                     let $r = unsafe { erased.downcast_ref::<$typ>() };
                     $dispatch_code
@@ -436,9 +445,9 @@ macro_rules! typed_dispatcher {
 macro_rules! typed_zip_dispatcher {
     (|$v1:ident, $v2:ident| $func:expr, $else_func:expr, $($typ:ty),+) => {{
         use $crate::{ShortTypeId, ErasedBox};
-        |id1: ShortTypeId, erased1: &ErasedBox, id2: ShortTypeId, erased2: &ErasedBox| {
+        |id1: ShortTypeId, erased1: &ErasedBox<_>, id2: ShortTypeId, erased2: &ErasedBox<_>| {
             match id1 {
-                $(_ if id1 == ShortTypeId::of::<$typ>() && id2 == id1 => {
+                $(_ if id1 == ShortTypeId::of_erased::<$typ, _>(erased1) && id2 == id1 => {
                     // This is safe as we have verified the type ID matches
                     let $v1 = unsafe { erased1.downcast_ref::<$typ>() };
                     let $v2 = unsafe { erased2.downcast_ref::<$typ>() };
@@ -471,10 +480,10 @@ impl<const N: usize> Default for ErasedBox<N> {
 }
 
 impl<const N: usize> ErasedBox<N> {
-    // Safe because we explicitly check the size of T... access by a different T is what makes it unsafe
+    // Safe because we explicitly check size and alignment of T... access by a different T is what makes it unsafe
     fn new<T: 'static>(value: T) -> Self {
         let mut me = Self { bytes: [0; N] };
-        if std::mem::size_of::<T>() <= N * 8 {
+        if is_inlinable::<T, N>() {
             unsafe {
                 init_inline_byte_buffer(&mut me.bytes, value);
             }
@@ -493,7 +502,7 @@ impl<const N: usize> ErasedBox<N> {
     }
 
     /// Copies raw bytes from another ErasedBox.  This should only be used when we can be sure that
-    /// the type contained is Copy... otherwise we are aliasing heap memory and violating fundamental ownership
+    /// the type contained is Copy and stored inline... otherwise we are aliasing heap memory and violating fundamental ownership
     /// principles.
     #[inline]
     unsafe fn copy_from(other: &ErasedBox<N>) -> Self {
@@ -514,7 +523,7 @@ impl<const N: usize> ErasedBox<N> {
         // cast_self.downcast_ref()
 
         // For now this if condition should become const for each T and thus should get compiled away
-        if std::mem::size_of::<T>() <= N * 8 {
+        if is_inlinable::<T, N>() {
             let cast_self: &InlineBox<T, N> = mem::transmute(self);
             cast_self.downcast_ref()
         } else {
@@ -532,7 +541,7 @@ impl<const N: usize> ErasedBox<N> {
     #[inline]
     pub unsafe fn downcast_mut<T: 'static>(&mut self) -> &mut T {
         // For now this if condition should become const for each T and thus should get compiled away
-        if std::mem::size_of::<T>() <= N * 8 {
+        if is_inlinable::<T, N>() {
             let cast_self: &mut InlineBox<T, N> = mem::transmute(self);
             cast_self.downcast_mut()
         } else {
@@ -544,7 +553,7 @@ impl<const N: usize> ErasedBox<N> {
     #[inline]
     unsafe fn drop_typed<T: 'static>(&mut self) {
         // For now this if condition should become const for each T and thus should get compiled away
-        if std::mem::size_of::<T>() <= N * 8 {
+        if is_inlinable::<T, N>() {
             let cast_self: &mut InlineBox<T, N> = mem::transmute(self);
             cast_self.drop_inner();
         } else {
@@ -663,7 +672,7 @@ impl<T: 'static, const N: usize> PtrBox<T, N> {
     #[allow(dead_code)]
     #[inline]
     pub fn new(value: T) -> Self {
-        assert!(std::mem::size_of::<T>() > (N * 8));
+        assert!(!is_inlinable::<T, N>());
         let mut bytes = [0u64; N];
         #[cfg(target_pointer_width = "64")]
         unsafe {
@@ -687,7 +696,7 @@ impl<T: 'static, const N: usize> PtrBox<T, N> {
 impl<T: 'static, const N: usize> DowncastOps<T> for PtrBox<T, N> {
     #[inline]
     fn downcast_ref(&self) -> &T {
-        // Safe because PtrBox has been created with a specific T and is only used when size of T is < N*8
+        // Safe because PtrBox has been created with a specific T and is only used when !is_inlinable::<T, N>()
         #[cfg(target_pointer_width = "64")]
         let t_ptr = self.bytes[0] as *const T;
         unsafe { &*t_ptr }
@@ -695,7 +704,7 @@ impl<T: 'static, const N: usize> DowncastOps<T> for PtrBox<T, N> {
 
     #[inline]
     fn downcast_mut(&mut self) -> &mut T {
-        // Safe because PtrBox has been created with a specific T and is only used when size of T is < N*8
+        // Safe because PtrBox has been created with a specific T and is only used when !is_inlinable::<T, N>()
         #[cfg(target_pointer_width = "64")]
         let t_ptr = self.bytes[0] as *mut T;
         unsafe { &mut *t_ptr }
@@ -717,16 +726,23 @@ impl<T: 'static, const N: usize> IsBoxInlinable<false, T, N> for () {
     type BoxType = PtrBox<T, N>;
 }
 
-/// Magic macro that "computes" a type based on the size of T compared to N.
-/// If T is less than or equal to N * 8, then it is inlinable.  We use the trait `IsBoxInlinable` to
-/// figure out the type we really need
+/// Magic macro that "computes" a type based on the size and alignment of T compared to N.
+/// If T is less than or equal to N * 8 and aligned to at most 8 bytes, then it is inlinable.
+/// We use the trait `IsBoxInlinable` to figure out the type we really need.
 /// Unfortunately, unless you are on nightly T and N parameters cannot be generic right now.  Could try some
 /// feature flags: #![feature(const_generics)]
 /// #![feature(const_evaluatable_checked)]
 #[macro_export]
 macro_rules! get_box_type_for_T {
     ($typ:ty, $n:expr) => {
-        <() as IsBoxInlinable<{ std::mem::size_of::<$typ>() <= $n * 8 }, $typ, $n>>::BoxType
+        <() as IsBoxInlinable<
+            {
+                std::mem::size_of::<$typ>() <= $n * 8
+                    && std::mem::align_of::<$typ>() <= std::mem::align_of::<u64>()
+            },
+            $typ,
+            $n,
+        >>::BoxType
     };
 }
 
@@ -737,13 +753,31 @@ mod tests {
 
     use super::*;
 
-    // Primitive, ie non Heap inline storage
+    // Primitive, ie non Heap inline storage, plus over-aligned i128 heap fallback
     #[test]
     fn test_leanbox_inline_primitive() {
-        // Start with a u128, try to access as u128
+        let mut small: LeanBox = LeanBox::new(-11i64);
+        let_assert!(Some(r64) = small.downcast_ref::<i64>());
+        check!(r64.abs() == 11i64);
+        // Verify inline: address of inner i64 lies within the LeanBox struct on the stack
+        let box_start = &small as *const LeanBox as usize;
+        let val_addr = r64 as *const i64 as usize;
+        check!(val_addr >= box_start && val_addr < box_start + std::mem::size_of::<LeanBox>());
+        *small.downcast_mut::<i64>().unwrap() = 23;
+        check!(small.downcast_ref::<i64>() == Some(&23));
+
+        // String fits in N=3 (24 bytes, align 8) and is stored inline
+        let str_box: LeanBox = LeanBox::new("hello leanbox".to_string());
+        let_assert!(Some(s_ref) = str_box.downcast_ref::<String>());
+        let s_box_start = &str_box as *const LeanBox as usize;
+        let s_addr = s_ref as *const String as usize;
+        check!(s_addr >= s_box_start && s_addr < s_box_start + std::mem::size_of::<LeanBox>());
+
+        // i128 has align 16 > 8 on modern 64-bit targets, so it falls back to PtrBox with 16-byte alignment
         let mut maybe: LeanBox = LeanBox::new(-11i128);
 
         let_assert!(Some(my_ref) = maybe.downcast_ref::<i128>());
+        check!((my_ref as *const i128 as usize) % std::mem::align_of::<i128>() == 0);
         check!(my_ref.abs() == 11i128);
 
         let_assert!(Some(mut_ref) = maybe.downcast_mut::<i128>());
@@ -751,8 +785,6 @@ mod tests {
 
         // Try to access as u64, shouldn't work
         check!(maybe.downcast_ref::<u64>() == None);
-
-        // There should be a drop here which is fine
     }
 
     // Inline storage of data with heap component.  This tests that drop and ownership rules are followed.

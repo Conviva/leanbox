@@ -95,7 +95,7 @@ impl<C: Clone, const N: usize> TypeRegistry<C, N> {
     /// Updating is guarded by a Mutex and is thus expensive.  We don't expect new types to be added very often.
     #[inline]
     pub fn ensure_has_type<T: 'static + Clone + Debug>(&self, custom_meta: &C) {
-        let id = ShortTypeId::of::<T>();
+        let id = ShortTypeId::of_for_n::<T, N>();
         self.ensure_has_id_and_meta(id, || {
             TypeMetadata::init_from_type::<T>(custom_meta.clone())
         })
