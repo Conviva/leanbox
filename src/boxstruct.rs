@@ -10,7 +10,7 @@ use shared_vector::AtomicSharedVector;
 
 use crate::{
     field_fns_for, short_typeid::ShortTypeId, type_registry::TypeRegistry, DebuggableErasedBox,
-    ErasedBox, FieldFns, LeanBoxWithMeta, TypeMetadata, DEFAULT_N,
+    ErasedBox, ErasedRef, FieldFns, LeanBoxWithMeta, TypeMetadata, DEFAULT_N,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +51,7 @@ impl<const N: usize> fmt::Debug for RegistryBoxStruct<N> {
         // NOTE: the use of debug_map() allows for nice nested struct formatting, when you use pretty-print format
         //   eg "{:#?}" in the format string.
         f.debug_map()
-            .entries((0..self.len()).filter_map(|i| self.debug_key_value_at(i, "")))
+            .entries((0..self.len()).filter_map(|i| debug_key_value_at(self, i, "")))
             .finish()
     }
 }
@@ -163,17 +163,7 @@ impl<const N: usize> RegistryBoxStruct<N> {
     }
 }
 
-impl<const N: usize> BoxStructOps<(), N> for RegistryBoxStruct<N> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[inline]
-    fn type_id_at(&self, index: usize) -> ShortTypeId {
-        self.items[index].1
-    }
-
+impl<const N: usize> BoxStructInternals<(), N> for RegistryBoxStruct<N> {
     #[inline]
     fn erased_box_at(&self, index: usize) -> &ErasedBox<N> {
         &self.items[index].0
@@ -185,19 +175,16 @@ impl<const N: usize> BoxStructOps<(), N> for RegistryBoxStruct<N> {
     }
 
     #[inline]
-    fn type_id_and_box_at(&self, index: usize) -> (ShortTypeId, &ErasedBox<N>) {
+    fn erased_ref_at(&self, index: usize) -> ErasedRef<'_, N> {
         let (erased_box, type_id) = &self.items[index];
-        (*type_id, erased_box)
+        ErasedRef::new(*type_id, erased_box)
     }
 
     #[inline]
-    fn box_and_id_iter(&self) -> impl Iterator<Item = (&ErasedBox<N>, ShortTypeId)> {
-        self.items.iter().map(|(e, id)| (e, *id))
-    }
-
-    #[inline]
-    fn type_meta_at(&self, index: usize) -> Option<TypeMetadata<(), N>> {
-        self.registry.meta_from_id(self.type_id_at(index))
+    fn erased_ref_iter(&self) -> impl Iterator<Item = ErasedRef<'_, N>> {
+        self.items
+            .iter()
+            .map(|(erased, id)| ErasedRef::new(*id, erased))
     }
 
     #[inline]
@@ -210,6 +197,23 @@ impl<const N: usize> BoxStructOps<(), N> for RegistryBoxStruct<N> {
             self.registry
                 .with_meta(*type_id, |meta| ((meta.fns.clone_fn)(erased_box), *type_id))
         }
+    }
+}
+
+impl<const N: usize> BoxStructOps<(), N> for RegistryBoxStruct<N> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    fn type_id_at(&self, index: usize) -> ShortTypeId {
+        self.items[index].1
+    }
+
+    #[inline]
+    fn type_meta_at(&self, index: usize) -> Option<TypeMetadata<(), N>> {
+        self.registry.meta_from_id(self.type_id_at(index))
     }
 
     #[inline]
@@ -255,9 +259,25 @@ impl<const N: usize> BoxStructOps<(), N> for RegistryBoxStruct<N> {
     }
 }
 
-/// Common operations for every type of BoxStruct - get, set, dispatch
-/// Implementations have to implement basic retrieval and iteration APIs to get all the higher level methods
-pub trait BoxStructOps<C: Clone, const N: usize> {
+/// Crate-private low-level `ErasedBox` operations backing [`BoxStructOps`].
+pub(crate) trait BoxStructInternals<C: Clone, const N: usize> {
+    fn erased_box_at(&self, index: usize) -> &ErasedBox<N>;
+
+    fn erased_box_mut(&mut self, index: usize) -> &mut ErasedBox<N>;
+
+    fn erased_ref_at(&self, index: usize) -> ErasedRef<'_, N>;
+
+    fn erased_ref_iter(&self) -> impl Iterator<Item = ErasedRef<'_, N>>;
+
+    /// Returns a clone of the Erased Box at index.  Intended for transfer to another BoxStruct or LeanBox itself.
+    fn cloned_box_and_id_at(&self, index: usize) -> (ErasedBox<N>, ShortTypeId);
+}
+
+/// Common operations for every type of BoxStruct - get, set, dispatch.
+/// Implementations have to implement the crate-private `BoxStructInternals` retrieval and iteration APIs (sealed so
+/// low-level `ErasedBox` accessors stay crate-private) plus the core trait methods to get all the higher level methods.
+#[allow(private_bounds)]
+pub trait BoxStructOps<C: Clone, const N: usize>: BoxStructInternals<C, N> {
     /// The number of items in this BoxStruct
     fn len(&self) -> usize;
 
@@ -268,17 +288,6 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     }
 
     fn type_id_at(&self, index: usize) -> ShortTypeId;
-
-    fn erased_box_at(&self, index: usize) -> &ErasedBox<N>;
-
-    fn erased_box_mut(&mut self, index: usize) -> &mut ErasedBox<N>;
-
-    fn type_id_and_box_at(&self, index: usize) -> (ShortTypeId, &ErasedBox<N>);
-
-    fn box_and_id_iter(&self) -> impl Iterator<Item = (&ErasedBox<N>, ShortTypeId)>;
-
-    /// Returns a clone of the Erased Box at index.  Intended for transfer to another BoxStruct or LeanBox itself.
-    fn cloned_box_and_id_at(&self, index: usize) -> (ErasedBox<N>, ShortTypeId);
 
     fn type_meta_at(&self, index: usize) -> Option<TypeMetadata<C, N>>;
 
@@ -336,22 +345,6 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
         }
     }
 
-    /// Outputs a key and DebuggableErasedBox, appropriate for implementing Debug/Display.
-    /// The key is in the format "{prefix} {index}: {type-name}", where prefix is an extra prefix string,
-    /// index is the slot or index number of the field, and type name is the type name of the field type.
-    #[inline]
-    fn debug_key_value_at(
-        &self,
-        index: usize,
-        prefix: &str,
-    ) -> Option<(String, DebuggableErasedBox<'_, N>)> {
-        let erased = self.erased_box_at(index);
-        self.type_meta_at(index).map(|meta| {
-            let key = format!("{} {}: {}", prefix, index, meta.type_name);
-            (key, DebuggableErasedBox(erased, meta.debug_fn))
-        })
-    }
-
     /// Carries out dynamic dispatch on one field of this struct - using a function which can
     /// carry out type specific functionality based on the type ID.  For example, if the different values
     /// in this box should all implement some method or some trait (they don't all have to implement the same trait!)
@@ -367,10 +360,9 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     #[inline]
     fn dispatch_at<F, O>(&self, f: F, index: usize) -> O
     where
-        F: Fn(ShortTypeId, &ErasedBox<N>) -> O,
+        F: Fn(ErasedRef<'_, N>) -> O,
     {
-        let (id, inner) = self.type_id_and_box_at(index);
-        (f)(id, inner)
+        (f)(self.erased_ref_at(index))
     }
 
     /// Carries out dynamic dispatch on all fields of this struct - using a function which can carry out type
@@ -401,11 +393,10 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     #[inline]
     fn dispatch<'s, F, O>(&'s self, f: F) -> impl Iterator<Item = O> + 's
     where
-        F: Fn(ShortTypeId, &ErasedBox<N>) -> O + 's,
+        F: Fn(ErasedRef<'_, N>) -> O + 's,
         C: 's,
     {
-        self.box_and_id_iter()
-            .map(move |(erased_box, type_id)| (f)(type_id, erased_box))
+        self.erased_ref_iter().map(f)
     }
 
     /// Carries out dynamic dispatch on all fields of this struct - using a function which can
@@ -427,18 +418,17 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     #[inline]
     fn dispatch_mut<'s, F, O>(&'s self, f: &'s mut F) -> impl Iterator<Item = O> + 's
     where
-        F: FnMut(ShortTypeId, &ErasedBox<N>) -> O + 's,
+        F: FnMut(ErasedRef<'_, N>) -> O + 's,
         C: 's,
     {
-        self.box_and_id_iter()
-            .map(|(erased_box, type_id)| (f)(type_id, erased_box))
+        self.erased_ref_iter().map(f)
     }
 
     /// Combines or zips fields from two structs together, calling a dynamic dispatch function to operate on
     /// both fields at the same time.
     /// This is a pretty advanced function. It could be used to implement, for example, PartialEq.
-    /// The dynamic dispatch function takes in the TypeID/ErasedBox from field i of struct 1, followed by
-    /// the TypeID/ErasedBox from field i of struct 2.
+    /// The dynamic dispatch function takes in the [`ErasedRef`] from field i of struct 1, followed by
+    /// the [`ErasedRef`] from field i of struct 2.
     ///
     /// Like the other dispatch functions, this returns an Iterator of the function output O.
     ///
@@ -458,13 +448,30 @@ pub trait BoxStructOps<C: Clone, const N: usize> {
     #[inline]
     fn zip_dispatch<'s, F, O>(&'s self, other: &'s Self, f: F) -> impl Iterator<Item = O> + 's
     where
-        F: Fn(ShortTypeId, &ErasedBox<N>, ShortTypeId, &ErasedBox<N>) -> O + 's,
+        F: Fn(ErasedRef<'_, N>, ErasedRef<'_, N>) -> O + 's,
         C: 's,
     {
-        self.box_and_id_iter().zip(other.box_and_id_iter()).map(
-            move |((my_box, my_id), (other_box, other_id))| (f)(my_id, my_box, other_id, other_box),
-        )
+        self.erased_ref_iter()
+            .zip(other.erased_ref_iter())
+            .map(move |(my_ref, other_ref)| (f)(my_ref, other_ref))
     }
+}
+
+/// Outputs a key and DebuggableErasedBox, appropriate for implementing Debug/Display.
+/// The key is in the format "{prefix} {index}: {type-name}", where prefix is an extra prefix string,
+/// index is the slot or index number of the field, and type name is the type name of the field type.
+#[inline]
+fn debug_key_value_at<'a, C: Clone, const N: usize, S: BoxStructOps<C, N>>(
+    s: &'a S,
+    index: usize,
+    prefix: &str,
+) -> Option<(String, DebuggableErasedBox<'a, N>)> {
+    let erased = s.erased_box_at(index);
+    s.type_meta_at(index).map(|meta| {
+        let key = format!("{} {}: {}", prefix, index, meta.type_name);
+        // debug_fn is from meta attached to the type_id of this ErasedBox, and borrows erased without copying
+        (key, DebuggableErasedBox(erased, meta.debug_fn))
+    })
 }
 
 impl<const N: usize> Drop for RegistryBoxStruct<N> {
@@ -564,7 +571,7 @@ impl<C: Clone, const N: usize> fmt::Debug for RegistryImBoxStruct<C, N> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "RegistryImBoxStruct<{}> ", N)?;
         f.debug_map()
-            .entries((0..self.len()).filter_map(|i| self.debug_key_value_at(i, "")))
+            .entries((0..self.len()).filter_map(|i| debug_key_value_at(self, i, "")))
             .finish()
     }
 }
@@ -642,25 +649,23 @@ impl<C: Clone, const N: usize> RegistryImBoxStruct<C, N> {
         result
     }
 
-    pub fn get_change_struct<T: 'static + Clone + Copy + std::fmt::Debug>(
+    pub fn get_change_struct<T: 'static + Clone + Copy + std::fmt::Debug, F>(
         before: &Self,
         after: &Self,
         null: T,
         meta: &C,
-        eq: fn(ShortTypeId, &ErasedBox<N>, ShortTypeId, &ErasedBox<N>) -> bool,
-    ) -> Self {
+        eq: F,
+    ) -> Self
+    where
+        F: Fn(ErasedRef<'_, N>, ErasedRef<'_, N>) -> bool,
+    {
         let len = before.len();
         if after.len() != len {
             panic!("Cannot get change struct, before and after have different lengths");
         }
         let mut result = Self::new(before.registry.clone());
         for i in 0..len {
-            if eq(
-                before.items[i].type_id,
-                &before.items[i].erased,
-                after.items[i].type_id,
-                &after.items[i].erased,
-            ) {
+            if eq(before.erased_ref_at(i), after.erased_ref_at(i)) {
                 result.init_new_field(null, meta);
             } else {
                 result.items.push(after.items[i].clone());
@@ -707,17 +712,7 @@ impl<C: Clone, const N: usize> RegistryImBoxStruct<C, N> {
     }
 }
 
-impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    #[inline]
-    fn type_id_at(&self, index: usize) -> ShortTypeId {
-        self.items[index].type_id
-    }
-
+impl<C: Clone, const N: usize> BoxStructInternals<C, N> for RegistryImBoxStruct<C, N> {
     #[inline]
     fn erased_box_at(&self, index: usize) -> &ErasedBox<N> {
         &self.items[index].erased
@@ -729,14 +724,16 @@ impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> 
     }
 
     #[inline]
-    fn type_id_and_box_at(&self, index: usize) -> (ShortTypeId, &ErasedBox<N>) {
+    fn erased_ref_at(&self, index: usize) -> ErasedRef<'_, N> {
         let field = &self.items[index];
-        (field.type_id, &field.erased)
+        ErasedRef::new(field.type_id, &field.erased)
     }
 
     #[inline]
-    fn box_and_id_iter(&self) -> impl Iterator<Item = (&ErasedBox<N>, ShortTypeId)> {
-        self.items.iter().map(|f| (&f.erased, f.type_id))
+    fn erased_ref_iter(&self) -> impl Iterator<Item = ErasedRef<'_, N>> {
+        self.items
+            .iter()
+            .map(|f| ErasedRef::new(f.type_id, &f.erased))
     }
 
     #[inline]
@@ -748,6 +745,18 @@ impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> 
             (field.fns.clone_fn)(&field.erased)
         };
         (cloned_erased, field.type_id)
+    }
+}
+
+impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    fn type_id_at(&self, index: usize) -> ShortTypeId {
+        self.items[index].type_id
     }
 
     #[inline]
@@ -788,6 +797,8 @@ impl<C: Clone, const N: usize> BoxStructOps<C, N> for RegistryImBoxStruct<C, N> 
             if typeid != expected_typeid {
                 return Err(BoxStructErr::TypeMismatch(expected_typeid, typeid));
             }
+            // Here we check whether the type has registered functions in the registry; we only replace
+            // this field if its metadata is available.
             if let Some(meta) = self.registry.types.load().get(&typeid) {
                 // Assigning over self.items[my_index] detaches via Copy-on-Write if shared
                 // and automatically drops the previous ImBoxStructField.

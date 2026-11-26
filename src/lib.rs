@@ -136,7 +136,7 @@ compile_error!("leanbox currently requires a 64-bit target pointer width");
 
 pub use short_typeid::ShortTypeId;
 
-/// Default for N, number of u64s inline space for a single field or [ErasedBox].
+/// Default for N, number of u64s inline space for a single field or `ErasedBox`.
 /// Three is a good number - allows you to inline string types natively.
 pub const DEFAULT_N: usize = 3;
 
@@ -297,7 +297,7 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
 
     /// Gets an immutable reference to the value, or None if the type does not match.
     /// This is the same API as for `Box<dyn Any>` but with no dynamic dispatch, and uses a very efficient
-    /// [ErasedBox] under the hood.
+    /// `ErasedBox` under the hood.
     /// Note that Rust optimizes size of `Option<&T>` to a single pointer (8 bytes on most platforms) as
     /// null pointers are not possible so Option uses null to store None.
     #[inline]
@@ -353,9 +353,9 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     #[inline]
     pub fn dispatch<F, O>(&self, f: F) -> O
     where
-        F: Fn(ShortTypeId, &ErasedBox<N>) -> O,
+        F: Fn(ErasedRef<'_, N>) -> O,
     {
-        (f)(self.type_id, &self.inner)
+        (f)(ErasedRef::new(self.type_id, &self.inner))
     }
 
     /// Carries out a kind of dynamic dispatch on this box's values - using a function which can
@@ -368,9 +368,9 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     #[inline]
     pub fn dispatch_mut<F, O>(&self, f: &mut F) -> O
     where
-        F: FnMut(ShortTypeId, &ErasedBox<N>) -> O,
+        F: FnMut(ErasedRef<'_, N>) -> O,
     {
-        (f)(self.type_id, &self.inner)
+        (f)(ErasedRef::new(self.type_id, &self.inner))
     }
 
     /// Dynamic dispatch for this LeanBox and another LeanBox.  This lets you run a dispatcher function which
@@ -379,9 +379,12 @@ impl<const N: usize, C> LeanBoxWithMeta<C, N> {
     #[inline]
     pub fn zip_dispatch<F, O>(&self, other: &Self, f: F) -> O
     where
-        F: Fn(ShortTypeId, &ErasedBox<N>, ShortTypeId, &ErasedBox<N>) -> O,
+        F: Fn(ErasedRef<'_, N>, ErasedRef<'_, N>) -> O,
     {
-        (f)(self.type_id, &self.inner, other.type_id, &other.inner)
+        (f)(
+            ErasedRef::new(self.type_id, &self.inner),
+            ErasedRef::new(other.type_id, &other.inner),
+        )
     }
 }
 
@@ -416,12 +419,67 @@ impl<const N: usize, C> std::fmt::Debug for LeanBoxWithMeta<C, N> {
     }
 }
 
+/// Safe, read-only type-checked view of an erased slot passed to `dispatch` and `zip_dispatch` closures.
+///
+/// `ErasedRef` encapsulates the private `ErasedBox` together with its verified [`ShortTypeId`],
+/// cannot be constructed outside `leanbox`, and exposes only safe type-checked downcasting.
+///
+/// `ErasedBox` itself is private to `leanbox`:
+/// ```compile_fail
+/// use leanbox::ErasedBox;
+/// ```
+#[derive(Copy, Clone)]
+pub struct ErasedRef<'a, const N: usize = DEFAULT_N> {
+    type_id: ShortTypeId,
+    inner: &'a ErasedBox<N>,
+}
+
+impl<const N: usize> Debug for ErasedRef<'_, N> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ErasedRef")
+            .field("type_id", &self.type_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, const N: usize> ErasedRef<'a, N> {
+    #[inline]
+    pub(crate) fn new(type_id: ShortTypeId, inner: &'a ErasedBox<N>) -> Self {
+        Self { type_id, inner }
+    }
+
+    /// Returns the [`ShortTypeId`] of the underlying value.
+    #[inline]
+    pub fn type_id(self) -> ShortTypeId {
+        self.type_id
+    }
+
+    /// Returns `true` if the underlying value has type `T`.
+    #[inline]
+    pub fn is<T: 'static>(self) -> bool {
+        self.type_id == ShortTypeId::of_for_n::<T, N>()
+    }
+
+    /// Safely downcasts to `&T` if `T` matches the stored [`ShortTypeId`], or returns `None`.
+    #[inline]
+    pub fn downcast_ref<T: 'static>(self) -> Option<&'a T> {
+        if self.is::<T>() {
+            // Safe: self.type_id was created alongside self.inner for the same T and N.
+            Some(unsafe { self.inner.downcast_ref::<T>() })
+        } else {
+            None
+        }
+    }
+}
+
 /// Macro to implement dispatcher functions for the `dispatch` and `dispatch_mut` methods of [LeanBox] and
-/// the similar methods for [RegistryBoxStruct].  These functions use match underneath, so they carry out a really fast
+/// the similar methods for [RegistryBoxStruct].  These functions use static type-id checks (`if let` chain) underneath,
+/// so they carry out a really fast
 /// form of dynamic dispatch without virtual table lookups, and in most cases code can be heavily inlined.
 /// It is similar to what is done by the enum_dispatch crate, though this is calling one method at a time.
 /// - You have to specify all the types manually.
 /// - The function must output the same type for all given input types
+/// - Expands to 100% safe Rust using [`ErasedRef::downcast_ref`], compatible with `#![forbid(unsafe_code)]`.
 /// - Since this is a macro, it is MUCH more flexible than Rust `dyn` dynamic dispatch, where trait methods
 ///   need to be "object safe".  For example, function signatures using generics like
 ///   `fn serialize<S>(&self, serializer: S)` cannot be used with dyn, but can here.
@@ -438,40 +496,37 @@ impl<const N: usize, C> std::fmt::Debug for LeanBoxWithMeta<C, N> {
 #[macro_export]
 macro_rules! typed_dispatcher {
     (|$r:ident| $dispatch_code:expr, $($typ:ty),+) => {{
-        use $crate::{ShortTypeId, ErasedBox};
-        |id: ShortTypeId, erased: &ErasedBox<_>| {
-            match id {
-                $(_ if id == ShortTypeId::of_erased::<$typ, _>(erased) => {
-                    // This is safe as we have verified the type ID matches
-                    let $r = unsafe { erased.downcast_ref::<$typ>() };
-                    $dispatch_code
-                } )+
-                _ => panic!("Unsupported type ID"),
+        |erased_ref: $crate::ErasedRef<'_, _>| {
+            $(if let Some($r) = erased_ref.downcast_ref::<$typ>() {
+                $dispatch_code
+            } else )+
+            {
+                panic!("Unsupported type ID")
             }
         }
     }};
 }
 
-/// Macro to implement dispatcher functions for `zip_dispatch` method of [RegistryBoxStruct]. It uses match for really
-/// fast, inlineable static dispatch, but types must be known. This also makes the simplifying assumption that the type
-/// ID of struct 1 is the same as the type ID of struct 2 - or rather only executes the underlying method
-/// `func(v1: &T, v2: &T) -> O`, where T is the type of the type IDs which must match. If the type IDs do not match,
-/// then it executes the else_func in the second argument.
+/// Macro to implement dispatcher functions for `zip_dispatch` method of [LeanBox] and [RegistryBoxStruct]. It uses
+/// static type checks for really fast, inlineable static dispatch, but types must be known. This also makes the
+/// simplifying assumption that the type ID of slot 1 is the same as the type ID of slot 2 - or rather only executes
+/// the underlying method `func(v1: &T, v2: &T) -> O`, where T is the type of the type IDs which must match. If the
+/// type IDs do not match, then it executes the else_func in the second argument.
 ///
 /// Syntax: `typed_zip_dispatcher!(|v1, v2| func(v1, v2), else_func, Type1, Type2, ...)`
 #[macro_export]
 macro_rules! typed_zip_dispatcher {
     (|$v1:ident, $v2:ident| $func:expr, $else_func:expr, $($typ:ty),+) => {{
-        use $crate::{ShortTypeId, ErasedBox};
-        |id1: ShortTypeId, erased1: &ErasedBox<_>, id2: ShortTypeId, erased2: &ErasedBox<_>| {
-            match id1 {
-                $(_ if id1 == ShortTypeId::of_erased::<$typ, _>(erased1) && id2 == id1 => {
-                    // This is safe as we have verified the type ID matches
-                    let $v1 = unsafe { erased1.downcast_ref::<$typ>() };
-                    let $v2 = unsafe { erased2.downcast_ref::<$typ>() };
-                    $func
-                } )+
-                _ => $else_func,
+        |erased1: $crate::ErasedRef<'_, _>, erased2: $crate::ErasedRef<'_, _>| {
+            if erased1.type_id() != erased2.type_id() {
+                $else_func
+            } $(else if let (Some($v1), Some($v2)) = (
+                erased1.downcast_ref::<$typ>(),
+                erased2.downcast_ref::<$typ>(),
+            ) {
+                $func
+            })+ else {
+                $else_func
             }
         }
     }};
@@ -482,11 +537,11 @@ macro_rules! typed_zip_dispatcher {
 /// `T` inline in its `[MaybeUninit<u64>; N]` buffer or as a heap `Box<T>` pointer (`is_inlinable::<T, N>()`).
 /// This allows for extremely fast access to the type with no runtime branches, pretty much as fast as a direct `&T`.
 ///
-/// This type is NOT safe to use by itself.  The reason is that it does not keep track of T or do any type checking;
-/// that is left to a container type like [LeanBox].  Thus, this type is at the core and when surrounded with proper
-/// type checking then it can work safely and effectively.
+/// This type is NOT safe to use by itself (and is therefore `pub(crate)`).  The reason is that it does not keep track of T
+/// or do any type checking; that is left to a container type like [LeanBox], [RegistryBoxStruct], or [ErasedRef].  Thus,
+/// this type is at the core and when surrounded with proper type checking then it can work safely and effectively.
 #[derive(Debug)]
-pub struct ErasedBox<const N: usize = DEFAULT_N> {
+pub(crate) struct ErasedBox<const N: usize = DEFAULT_N> {
     bytes: [MaybeUninit<u64>; N],
 }
 
@@ -533,9 +588,10 @@ impl<const N: usize> ErasedBox<N> {
     /// # Safety
     /// This API is NOT safe to use by itself.  The reason is that it does not keep track of T or do any type checking;
     /// Another mechanism is needed to verify that T is correct and matches the underlying content.  This is what
-    /// the main types [LeanBox] and [RegistryBoxStruct] etc are for.
+    /// the main types [LeanBox], [RegistryBoxStruct], and [ErasedRef] are for.
     #[inline]
-    pub unsafe fn downcast_ref<T: 'static>(&self) -> &T {
+    pub(crate) unsafe fn downcast_ref<T: 'static>(&self) -> &T {
+        // For now this if condition should become const for each T and thus should get compiled away
         if is_inlinable::<T, N>() {
             &*(self.bytes.as_ptr() as *const T)
         } else {
@@ -551,7 +607,8 @@ impl<const N: usize> ErasedBox<N> {
     /// Another mechanism is needed to verify that T is correct and matches the underlying content.  This is what
     /// the main types [LeanBox] and [RegistryBoxStruct] etc are for.
     #[inline]
-    pub unsafe fn downcast_mut<T: 'static>(&mut self) -> &mut T {
+    pub(crate) unsafe fn downcast_mut<T: 'static>(&mut self) -> &mut T {
+        // For now this if condition should become const for each T and thus should get compiled away
         if is_inlinable::<T, N>() {
             &mut *(self.bytes.as_mut_ptr() as *mut T)
         } else {
@@ -560,8 +617,13 @@ impl<const N: usize> ErasedBox<N> {
         }
     }
 
+    /// Drops the contained value of type `T` in place (or frees the heap `Box<T>` if not inlined).
+    ///
+    /// # Safety
+    /// Caller must guarantee `self` currently holds a valid, initialized value of type `T` and is not accessed afterwards.
     #[inline]
     unsafe fn drop_typed<T: 'static>(&mut self) {
+        // For now this if condition should become const for each T and thus should get compiled away
         if is_inlinable::<T, N>() {
             std::ptr::drop_in_place(self.bytes.as_mut_ptr() as *mut T);
         } else {
@@ -572,7 +634,7 @@ impl<const N: usize> ErasedBox<N> {
 }
 
 /// Convenience struct for implementing Debug for ErasedBox, LeanBox and related types
-pub struct DebuggableErasedBox<'a, const N: usize>(
+pub(crate) struct DebuggableErasedBox<'a, const N: usize>(
     &'a ErasedBox<N>,
     fn(&ErasedBox<N>, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error>,
 );
@@ -622,6 +684,8 @@ mod tests {
 
         // Try to access as u64, shouldn't work
         check!(maybe.downcast_ref::<u64>() == None);
+
+        // There should be a drop here which is fine
     }
 
     // Inline storage of data with heap component.  This tests that drop and ownership rules are followed.

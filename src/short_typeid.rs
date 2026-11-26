@@ -32,6 +32,7 @@ impl Hasher for TypeIdXorHasher {
 
     #[inline]
     fn write_u128(&mut self, i: u128) {
+        // XOR upper and lower 64 bits for more entropy and uniqueness
         self.0 ^= (i >> 64) as u64 ^ (i as u64);
     }
 }
@@ -75,13 +76,6 @@ impl ShortTypeId {
         } else {
             Self(short_bits & !IS_DROP_NEEDS_CLONE)
         }
-    }
-
-    /// Helper used by dispatcher macros to infer `N` from `&ErasedBox<N>`.
-    #[doc(hidden)]
-    #[inline]
-    pub fn of_erased<T: 'static, const N: usize>(_erased: &crate::ErasedBox<N>) -> Self {
-        Self::of_for_n::<T, N>()
     }
 
     /// Returns true if the `ErasedBox` for this type requires calling `drop_fn` / `clone_fn`
